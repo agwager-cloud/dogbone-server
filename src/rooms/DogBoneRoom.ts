@@ -97,6 +97,7 @@ const BOARD_DEBUFF_WEIGHTS: { type: PowerType; weight: number }[] = [
 ];
 
 const MAX_PLAYER_NAME_LENGTH = 8;
+const MAX_TEAM_SIZE = 10;
 
 const MAZE_ROWS = 11;
 const MAZE_COLS = 11;
@@ -120,6 +121,10 @@ export class DogBoneRoom extends Room<LobbyState> {
   // when a student double-taps Join, refreshes, or reconnects.
   private activeSessionIdByClientId = new Map<string, string>();
   private clientIdBySessionId = new Map<string, string>();
+
+  // Names removed by the host stay blocked for the lifetime of this room.
+  // Students may immediately rejoin, but only after choosing a different name.
+  private blockedPlayerNameKeys = new Set<string>();
 
   private static generateJoinCode(): string {
     let code = "";
@@ -148,6 +153,15 @@ export class DogBoneRoom extends Room<LobbyState> {
       .slice(0, MAX_PLAYER_NAME_LENGTH)
       .join("")
       .trim();
+  }
+
+  private getPlayerNameKey(value: unknown) {
+    return this.normalizePlayerName(value, "").toLocaleLowerCase();
+  }
+
+  private isBlockedPlayerName(value: unknown) {
+    const key = this.getPlayerNameKey(value);
+    return key.length > 0 && this.blockedPlayerNameKeys.has(key);
   }
 
   private normalizeClientId(value: unknown, fallback: string) {
@@ -306,6 +320,10 @@ export class DogBoneRoom extends Room<LobbyState> {
       this.handleCastPower(client, message);
     });
 
+    this.onMessage("cast_power_auto", (client) => {
+      this.handleCastPowerAuto(client);
+    });
+
     this.onMessage(
       "set_target_score",
       (client, message: SetTargetScoreMessage) => {
@@ -342,6 +360,16 @@ export class DogBoneRoom extends Room<LobbyState> {
     });
   }
 
+  onAuth(_client: Client, options: JoinOptions) {
+    if (this.isBlockedPlayerName(options?.name)) {
+      throw new Error(
+        "That name was removed by the host. Choose a different name to rejoin.",
+      );
+    }
+
+    return true;
+  }
+
   onJoin(client: Client, options: JoinOptions) {
     console.log(`Client joined: ${client.sessionId}`, options);
 
@@ -350,6 +378,18 @@ export class DogBoneRoom extends Room<LobbyState> {
       client.sessionId,
     );
     const submittedName = typeof options?.name === "string" ? options.name : "";
+
+    // onAuth performs the normal rejection. Keep the same check here as a
+    // compatibility guard for transports/adapters that bypass room auth hooks.
+    if (this.isBlockedPlayerName(submittedName)) {
+      client.send("name_rejected", {
+        reason: "That name was removed by the host. Choose a different name to rejoin.",
+      });
+      this.clock.setTimeout(() => {
+        (client as any)?.leave?.(4003, "Choose a different name.");
+      }, 40);
+      return;
+    }
 
     const reconnectedPlayer = this.reconnectExistingClientSession(
       client,
@@ -495,6 +535,23 @@ export class DogBoneRoom extends Room<LobbyState> {
     const target = this.state.players.get(targetSessionId);
     if (!target) return;
 
+    if (target.teamId !== targetTeamId) {
+      let targetTeamCount = 0;
+      for (const player of this.state.players.values()) {
+        if (player.sessionId !== targetSessionId && player.teamId === targetTeamId) {
+          targetTeamCount += 1;
+        }
+      }
+
+      if (targetTeamCount >= MAX_TEAM_SIZE) {
+        client.send("team_full", {
+          teamId: targetTeamId,
+          reason: `${this.getTeamName(targetTeamId)} Team already has ${MAX_TEAM_SIZE} players.`,
+        });
+        return;
+      }
+    }
+
     target.teamId = targetTeamId;
     target.isRunner = false;
     target.hasBone = false;
@@ -515,7 +572,8 @@ export class DogBoneRoom extends Room<LobbyState> {
   }
 
   private handleRemovePlayer(client: Client, message: RemovePlayerMessage) {
-    if (!this.canHostEditLobby(client)) return;
+    // Moderation is available in the lobby, during play and on results screens.
+    if (!this.isHostClient(client)) return;
 
     const targetSessionId =
       typeof message?.sessionId === "string" ? message.sessionId : "";
@@ -526,21 +584,45 @@ export class DogBoneRoom extends Room<LobbyState> {
     const target = this.state.players.get(targetSessionId);
     if (!target) return;
 
+    const blockedNameKey = this.getPlayerNameKey(target.name);
+    if (blockedNameKey) {
+      this.blockedPlayerNameKeys.add(blockedNameKey);
+    }
+
     this.clearPowerExpireTimer(targetSessionId);
     this.clearEffectTimers(targetSessionId);
 
-    if (this.state.boneCarrierSessionId === targetSessionId) {
+    const wasBoneCarrier = this.state.boneCarrierSessionId === targetSessionId;
+
+    if (wasBoneCarrier) {
       this.state.boneCarrierSessionId = "";
+      this.stopBoardDebuffSpawner();
+      this.clearAllBoardDebuffItems();
+      this.state.roundMessage =
+        `${target.name} was removed. The bone is back in the centre.`;
     }
 
     this.state.players.delete(targetSessionId);
+
+    const targetClientId = this.clientIdBySessionId.get(targetSessionId);
+    this.clientIdBySessionId.delete(targetSessionId);
+    if (
+      targetClientId &&
+      this.activeSessionIdByClientId.get(targetClientId) === targetSessionId
+    ) {
+      this.activeSessionIdByClientId.delete(targetClientId);
+    }
+
+    if (this.state.gameStarted && this.state.roundPhase === "playing") {
+      this.scheduleNextPowerSpawn(true);
+    }
 
     const targetClient = this.clients.find(
       (roomClient) => roomClient.sessionId === targetSessionId,
     );
 
     targetClient?.send("removed_from_room", {
-      reason: "Removed by the host.",
+      reason: "Removed by the host. Choose a different name before rejoining.",
     });
 
     // Tell the client first, then close their socket if the Colyseus version
@@ -550,7 +632,7 @@ export class DogBoneRoom extends Room<LobbyState> {
     }, 80);
 
     console.log(
-      `Host removed ${target.name} (${target.sessionId}) from room ${this.roomId}`,
+      `Host removed ${target.name} (${target.sessionId}) from room ${this.roomId}; blocked name key=${blockedNameKey}`,
     );
   }
 
@@ -1147,6 +1229,65 @@ export class DogBoneRoom extends Room<LobbyState> {
     return allowedDistance;
   }
 
+  private handleCastPowerAuto(client: Client) {
+    if (!this.state.gameStarted) return;
+    if (this.state.roundPhase !== "playing") return;
+
+    const caster = this.state.players.get(client.sessionId);
+    if (!caster || !caster.activePower) return;
+
+    const power = caster.activePower as PowerType;
+    const runners = Array.from(this.state.players.values()).filter(
+      (player) => player.isRunner,
+    );
+
+    let target: Player | undefined;
+
+    if (caster.isRunner) {
+      if (!caster.hasBoardPower || !this.isDebuffPower(power) || caster.hasBone) {
+        return;
+      }
+
+      target = runners.find(
+        (player) =>
+          player.teamId !== caster.teamId &&
+          player.hasBone &&
+          this.state.boneCarrierSessionId === player.sessionId,
+      );
+    } else if (this.isBuffPower(power)) {
+      // Each team has one active runner, so buffs can be applied immediately.
+      target = runners.find((player) => player.teamId === caster.teamId);
+    } else if (this.isDebuffPower(power)) {
+      const opponentRunners = runners.filter(
+        (player) => player.teamId !== caster.teamId,
+      );
+
+      // Drop Bone can only affect the carrier. Other debuffs prefer the carrier
+      // (the most useful automatic target), then fall back to a random opponent.
+      target = opponentRunners.find(
+        (player) =>
+          player.hasBone &&
+          this.state.boneCarrierSessionId === player.sessionId,
+      );
+
+      if (!target && power !== "drop_bone" && opponentRunners.length > 0) {
+        target =
+          opponentRunners[Math.floor(Math.random() * opponentRunners.length)];
+      }
+    }
+
+    if (!target) {
+      client.send("power_auto_failed", {
+        reason: this.isBuffPower(power)
+          ? "Your team runner is not available yet."
+          : "There is no valid opponent for that power yet.",
+      });
+      return;
+    }
+
+    this.handleCastPower(client, { targetSessionId: target.sessionId });
+  }
+
   private handleCastPower(client: Client, message: CastPowerMessage) {
     if (!this.state.gameStarted) return;
     if (this.state.roundPhase !== "playing") return;
@@ -1358,7 +1499,7 @@ export class DogBoneRoom extends Room<LobbyState> {
       this.state.boardPowerItems.delete(itemId);
       this.giveRunnerBoardPower(player, power);
 
-      this.state.roundMessage = `${player.name} picked up ${this.getPowerName(power)}! Click the opponent carrying the bone within 10 seconds.`;
+      this.state.roundMessage = `${player.name} picked up ${this.getPowerName(power)}! Press USE POWER (or Space) within 10 seconds.`;
       return true;
     }
 
