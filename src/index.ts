@@ -10,7 +10,18 @@ const app = express();
 // Keep CORS open because the itch.io HTML5 iframe can be served from itch.io
 // or an itch.io CDN domain. This is safe here because the game uses room codes,
 // not cookies or private account data.
-app.use(cors());
+app.use(
+  cors({
+    // The itch.io HTML5 game is served from itch.io/itch.zone origins. Reflect
+    // the requesting origin so stricter managed browsers accept Colyseus'
+    // cross-origin matchmaking requests. Dog & Bone does not use cookies or
+    // private account data.
+    origin: true,
+    credentials: true,
+    methods: ["GET", "POST", "OPTIONS"],
+    allowedHeaders: ["Accept", "Authorization", "Content-Type"],
+  }),
+);
 app.use(express.json());
 
 app.get("/", (_req: Request, res: Response) => {
